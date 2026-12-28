@@ -1,0 +1,10 @@
+[
+ {"ask": "when did I last talk to Pat", "first": "Q27", "shows": "Tuesday 2026-02-03, 4:45 PM"},
+ {"ask": "when did I last speak with Pat", "first": "Q27", "shows": "talked for 21 min 0 s"},
+ {"ask": "my last conversation with Robin", "first": "Q26"},
+ {"ask": "did I miss a call from Pat", "first": "Q30"},
+ {"ask": "how long did I talk to Pat on Tuesday", "first": "Q27", "shows": "talked for 21 min 0 s"},
+ {"ask": "recent missed calls", "first": "Q30", "needs": "suggest"},
+ {"ask": "calls that were not answered", "first": "Q30", "needs": "suggest"},
+ {"ask": "Missed call from +12025550161", "first": "Q33"}
+]

@@ -1,0 +1,13 @@
+[
+ {"ask": "what time did Pat say to meet", "first": "2026-01-06:0ad2aee0d8bcfaa7", "shows": "(3:40 PM)\nPat Testley: Shall we meet at the bridge"},
+ {"ask": "slow trumpet on the old radio", "first": "2026-01-06:0ad2aee0d8bcfaa7", "shows": "PM)"},
+ {"ask": "which heron did Pat see on Tuesday", "first": "2026-01-06:0ad2aee0d8bcfaa7", "shows": "(Tuesday 2026-01-06, from 9:00 AM)"},
+ {"ask": "what did Pat say about the deposit", "first": "2025-11-04:0ad2aee0d8bcfaa7", "shows": "(Tuesday 2025-11-04, from 6:15 PM)"},
+ {"ask": "otter at the weir", "first": "2025-11-20:0ad2aee0d8bcfaa7", "shows": "from 7:30 AM"},
+ {"ask": "parcel arrives today", "first": "2026-02-04:87b08391435df66e", "needs": "suggest"},
+ {"ask": "see you at the library", "first": "2026-01-03:595cced60f361922"},
+ {"ask": "when did Pat last mention the hedge", "first": "2026-02-01:0ad2aee0d8bcfaa7", "needs": "suggest"},
+ {"ask": "when did I last text Pat", "first": "2026-02-03:0ad2aee0d8bcfaa7", "shows": "(Tuesday 2026-02-03, from 7:50 AM)", "needs": "suggest"},
+ {"ask": "the last time Pat mentioned the radio", "first": "2026-01-06:0ad2aee0d8bcfaa7", "needs": "suggest"},
+ {"ask": "the last message about a parcel", "first": "2026-02-04:87b08391435df66e", "needs": "suggest"}
+]

@@ -1,0 +1,9 @@
+[
+ {"ask": "the invoice PDF from the pottery studio", "first": "m5af8e37f85a94829", "needs": "suggest", "shows": "attached: invoice-0312.pdf"},
+ {"ask": "what did I send Pat about the fair", "first": "m330ce07d417c6e20", "shows": "sent by you"},
+ {"ask": "the spreadsheet with the glaze recipes", "first": "mc116d20a70c7c91f", "shows": "attached: glaze recipes.xlsx"},
+ {"ask": "what was the last mail from Robin about the kiln", "first": "m7c69cbdb5ad892e5"},
+ {"ask": "which mail came on Saturday 2026-02-14", "first": "m4d704a5a0932cd16", "shows": "Saturday 2026-02-14, 12:00 PM"},
+ {"ask": "what was the last mail about the kiln shelf", "first": "m7c69cbdb5ad892e5", "needs": "suggest"},
+ {"ask": "latest mail from Pat about the craft fair", "first": "m5bb6e668d19b0618", "needs": "suggest"}
+]

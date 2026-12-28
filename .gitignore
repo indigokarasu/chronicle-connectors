@@ -5,3 +5,4 @@ __pycache__/
 *.sqlite*
 *.zip
 *.json
+!tests/questions/*.json

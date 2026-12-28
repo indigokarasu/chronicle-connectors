@@ -1,0 +1,11 @@
+[
+ {"ask": "which celadon glaze for porcelain bowls", "first": "claude_code:eeee-1", "needs": "suggest"},
+ {"ask": "what did I ask Claude about celadon glaze on porcelain", "first": "claude_code:eeee-1", "needs": "suggest"},
+ {"ask": "when did I last ask about celadon glaze for porcelain bowls", "first": "claude_code:eeee-1", "needs": "suggest"},
+ {"ask": "how thick should the porcelain glaze be", "first": "claude_code:eeee-1", "shows": "me: And how thick for porcelain?"},
+ {"ask": "the program that sorted kiln notes by date", "first": "claude_code:dddd-1", "shows": "a program: Sort these kiln notes"},
+ {"ask": "do bees sleep in winter", "first": "chatgpt:bbbb-1"},
+ {"ask": "what did I ask Claude on Saturday 2026-01-31", "first": "claude_code:eeee-1"},
+ {"ask": "when did I last ask Claude about cracked raku pots", "first": "claude_code:hhhh-2", "needs": "suggest"},
+ {"ask": "when does a raku pot crack", "first": "claude_code:hhhh-1", "needs": "suggest"}
+]

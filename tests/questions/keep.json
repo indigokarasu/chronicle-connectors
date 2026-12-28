@@ -1,0 +1,12 @@
+[
+ {"ask": "the wifi card I took a picture of", "first": "wifi-card", "shows": "Fernlodge-Guest"},
+ {"ask": "what is the guest network at Fernlodge", "first": "wifi-card", "shows": "in the picture: "},
+ {"ask": "what is left on the packing list", "first": "packing", "shows": "still open: tent pegs; rain jacket"},
+ {"ask": "is the rain jacket still open on the packing list", "first": "packing"},
+ {"ask": "which packing list had a lantern", "first": "packing-old", "shows": "done: tent pegs; rain jacket; lantern"},
+ {"ask": "that page about where herons nest", "first": "herons", "shows": "https://example.com/a/8841"},
+ {"ask": "the link for sourdough beginners", "first": "other-link"},
+ {"ask": "picture of the kiln shelf", "first": "shelf", "shows": "(a picture without words)"},
+ {"ask": "when did I last write about leek soup", "first": "soup-new", "shows": "last changed Tuesday 2026-02-10", "needs": "suggest"},
+ {"ask": "what did I write on Saturday 2024-02-10", "first": "soup-old"}
+]

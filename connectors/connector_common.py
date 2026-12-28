@@ -16,14 +16,16 @@ import os
 import re
 import sqlite3
 import sys
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 APPLE = 978307200               # Apple counts seconds from 2001-01-01
 PART = 30_000                   # characters in one record: Chronicle indexes the first 48 passages of up to 900 each
-MISSING = object()
+WATCH = 1000                    # how many records that may still change a cursor remembers
+DAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 
 
 class OptionError(ValueError):
@@ -93,6 +95,33 @@ def part_id(rid, i):
 
 def short_hash(*what):
     return hashlib.sha256("\x00".join(str(w) for w in what).encode("utf-8", "replace")).hexdigest()[:16]
+
+
+class Files:
+    """What was read from files, for as long as they stay the same. It lives in memory: a connector writes nothing.
+
+        text = self.files.read(path, body_of)          # body_of(path) runs only when size or time of change is new
+        self.files.only(paths)                         # now and then: forget the files that are gone
+
+    What comes back is the kept object itself: do not change it. When what you keep depends on an option, make one
+    `Files` per connector, in `setup`. A reading that raises is not kept."""
+
+    def __init__(self):
+        self.known = {}
+
+    def read(self, path, how, part=""):
+        """`part` tells apart several things read from one file, such as the members of a zip."""
+        st, k = os.stat(path), (str(path), part)
+        stamp, old = (st.st_mtime_ns, st.st_size), self.known.get(k)
+        if old and old[0] == stamp:
+            return old[1]
+        got = how(path)
+        self.known[k] = (stamp, got)         # the stamp from before the reading: a change meanwhile is read next time
+        return got
+
+    def only(self, paths):
+        wanted = {str(p) for p in paths}
+        self.known = {k: v for k, v in list(self.known.items()) if k[0] in wanted}
 
 
 # ------------------------------------------------------------------ people
@@ -181,10 +210,16 @@ class People:
 # ------------------------------------------------------------------ the interface
 
 class Source:
-    """One store. A subclass names itself and its options and writes `walk`."""
+    """One store. A subclass names itself and its options and writes `walk`.
+
+    It may also set SUGGEST, and write `coverage`, `settled` and, with KEEP, `without`."""
 
     NAME, TITLE, ABOUT, TYPES = "", "", "", []
     OPTIONS = {}                 # name: default
+    LATER = ()                   # options that came after the first release of a source with KEEP: see `mark`
+    KEEP = "keep_expired"        # the option, if the source has it, that keeps in memory what the store threw away
+    SUGGEST = {}                 # how Chronicle should treat the source where its config says nothing. Any of by_date, cards,
+    #                              one_per_title (true or false), demote (a pattern), passages (1 to 1000), min_keep (0 to 1), stale_days
     COMMON = {"start": "", "timezone": ""}
 
     def __init__(self, options):
@@ -218,6 +253,23 @@ class Source:
         days = [(r.get("updated") or r.get("when") or "")[:10] for _c, r in self.walk(None, [])]
         return max(days, default=""), ""
 
+    def coverage(self):
+        """How complete the source is, for `health`: "from" (its first day) and whole numbers "cut", "without_text",
+        "unnamed", "left_out". Only what applies."""
+        return {}
+
+    def settled(self, record):
+        """With KEEP on: False while this record may still change, such as a voicemail whose transcript is not there
+        yet. It and what comes after it are then compared again at each refresh, and listed again when they changed.
+        It has to become True with time, or the source never stops looking back."""
+        return True
+
+    def without(self):
+        """With KEEP on: the ids of what is in the store now and is left out by an option. Memory may hold it from before
+        `skip` was set, and a source that keeps things takes nothing away unless it is told to. A source with KEEP and an
+        option that leaves something out has to write this."""
+        return []
+
     # -- time
 
     def at(self, seconds):
@@ -228,6 +280,21 @@ class Source:
 
     def stamp(self, seconds):
         return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def clock(self, seconds):
+        """9:00 AM"""
+        t = self.at(seconds)
+        return "%d:%02d %s" % (t.hour % 12 or 12, t.minute, "PM" if t.hour >= 12 else "AM")
+
+    def moment(self, seconds):
+        """Tuesday 2027-01-05, 9:00 AM: a time as people ask for it, so that a search by words or meaning finds it."""
+        return "%s %s, %s" % (DAYS[self.at(seconds).weekday()], self.day(seconds), self.clock(seconds))
+
+    def span(self, begin, end=None):
+        """Tuesday 2027-01-05, 9:00 AM to 10:30 AM, with the second day named too when it is another one."""
+        if end is None or end <= begin:
+            return self.moment(begin)
+        return "%s to %s" % (self.moment(begin), self.clock(end) if self.day(begin) == self.day(end) else self.moment(end))
 
     def begins(self, day):
         """The first second of a day here."""
@@ -240,16 +307,19 @@ class Source:
 
     def describe(self):
         return {"interface": 1, "name": self.NAME, "version": VERSION, "title": self.TITLE, "about": self.ABOUT,
-                "record_types": self.TYPES, "supports": ["describe", "health", "get", "search", "changes"]}
+                "record_types": self.TYPES, "supports": ["describe", "health", "get", "search", "changes"],
+                **({"suggest": dict(self.SUGGEST)} if self.SUGGEST else {})}
 
     def health(self):
         try:
             as_of, note = self.newest()
+            covers = {k: v for k, v in self.coverage().items() if v is not None and v != ""}
         except FileNotFoundError as e:
             return {"ok": False, "detail": str(e)}
         except (PermissionError, sqlite3.DatabaseError) as e:
             return {"ok": False, "detail": "it could not be opened (%s). On a Mac, the program that runs this needs Full Disk Access" % type(e).__name__}
-        return {"ok": True, **({"as_of": as_of} if as_of else {}), "detail": note or "read-only"}
+        return {"ok": True, **({"as_of": as_of} if as_of else {}), "detail": note or "read-only",
+                **({"coverage": covers} if covers else {})}
 
     def get(self, id):
         return next((r for _c, r in self.walk(None, []) if r["id"] == id), None)
@@ -269,28 +339,71 @@ class Source:
                     yield sum(w in title or w in text for w in words), hits, r.get("when") or "", -n, r
         return [x[-1] for x in heapq.nlargest(max(1, int(limit)), scored(), key=lambda x: x[:4])]
 
+    def mark(self):
+        """Eight letters that stand for the options. A cursor of a source with KEEP begins with them.
+
+        A new option would change them for everyone who updates this file, and what has expired would go. So an option
+        in LATER counts only once somebody sets it."""
+        first = {**self.COMMON, **self.OPTIONS}
+        told = {k: v for k, v in self.o.items() if k not in self.LATER or v != first[k]}
+        return short_hash(json.dumps(told, sort_keys=True, default=str))[:8]
+
     def changes(self, since=None, limit=100):
         """The whole list every time, so that what is gone here also goes from memory.
 
-        With `keep_expired`, only what is new since the last time: what the store threw away stays in memory. The
-        cursor then begins with a mark of the options. After a change to them, `skip` above all, one whole list
-        follows, or something that is now to be left out would stay."""
-        trouble, limit, keep = [], max(1, int(limit)), bool(self.o.get("keep_expired"))
-        mark, whole, after = short_hash(json.dumps(self.o, sort_keys=True, default=str))[:8], not keep, since or None
+        With KEEP on, only what is new since the last time: what the store threw away stays in memory. The cursor then
+        begins with a mark of the options. After a change to them, `skip` above all, one whole list follows, or
+        something that is now to be left out would stay. A list that starts from nothing names what `without` gives, for
+        the same reason.
+
+        After KEEP is switched off, the cursor from before means nothing to `walk`: the whole list follows."""
+        trouble, limit, keep = [], max(1, int(limit)), bool(self.o.get(self.KEEP))
+        if since and not keep and self.KEEP in self.o and re.match(r"[0-9a-f]{8}[!:?]", since):
+            since = None
+        mark, whole, after = self.mark() if keep else "", not keep, since or None
         if keep and since:
             whole = since[:8] != mark or since[8:9] == "!"
-            after = (since[9:] or None) if since[:8] == mark else None
-        got = list(itertools.islice(self.walk(after, trouble), limit + 1))
-        more, got = len(got) > limit, got[:limit]
-        at = got[-1][0] if got else after or ""
-        out = {"records": [r for _c, r in got], "deleted": [], "more": more}
-        if whole:
-            out.update(full=True, next=(mark + "!" + at if keep else at) if more else None)
+            after = (since[8:] if since[8:9] == "?" else since[9:] or None) if since[:8] == mark else None
+        if keep and not whole:
+            out = self._news(mark, after, limit, trouble)
         else:
-            out["next"] = mark + ":" + at
+            got = list(itertools.islice(self.walk(after, trouble), limit + 1))
+            more, got = len(got) > limit, got[:limit]
+            at = got[-1][0] if got else after or ""
+            out = {"records": [r for _c, r in got], "deleted": [], "more": more, "full": True,
+                   "next": (mark + "!" + at if keep else at) if more else None}
+        if keep and not since:
+            out["deleted"] = list(self.without())
         if trouble:
             out["partial"] = True
         return {k: v for k, v in out.items() if v is not None}
+
+    def _news(self, mark, after, limit, trouble):
+        """What is new or changed since the cursor. It holds the point up to which every record is settled and, while
+        there are records after it, a fingerprint of each: mark:point or mark?[point, {cursor: fingerprint}]."""
+        known = {}
+        if after and after[0] == "?":
+            after, known = json.loads(after[1:])
+        point, watch, ahead, got, more = after or "", {}, dict(known), [], False
+        for at, r in self.walk(after or None, trouble):
+            final = not watch and self.settled(r)
+            now = "" if final and at not in known else short_hash(json.dumps(r, sort_keys=True))
+            if not now or known.get(at) != now:
+                if len(got) == limit:
+                    more = True
+                    break
+                got.append(r)
+            ahead.pop(at, None)
+            if final:
+                point = at
+            else:
+                watch[at] = now
+        if more:
+            watch.update(ahead)                  # the next page gets to these
+        for at in list(watch)[:-WATCH]:          # a cursor has to stay small: the oldest count as settled
+            point = at
+            del watch[at]
+        return {"records": got, "deleted": [], "more": more, "next": "%s?%s" % (mark, json.dumps([point, watch])) if watch else "%s:%s" % (mark, point)}
 
 
 class ChatDays(Source):
@@ -300,9 +413,21 @@ class ChatDays(Source):
     `skip` names, and `messages(c, chats, begin)` -> (seconds, chat number, message number, who, text) by time."""
 
     COMMON = {**Source.COMMON, "skip": []}
+    PAUSE = 0                    # seconds: how far a message may be from the time above it. "(Tuesday 2027-01-05, from 9:00 AM)" opens
+    #                              each day, "(3:40 PM)" follows a silence, or a talk, of that length. 0: no such lines
+    STRETCH = 400                # characters after which the time is said again, if it is another: a passage of a day should show one
+    LATE = 7                     # days in which messages may still arrive for a day that is over
 
     def setup(self):
         self.skip = Skip(self.o["skip"], "skip")
+
+    def joined(self, chat):
+        """A name that several chats share, such as one person's number and mail address: their records of one day then
+        count as one search result. `chat` is what `chats` gave for it. "" for a chat on its own."""
+        return ""
+
+    def settled(self, record):
+        return record["when"] < self.day(time.time() - self.LATE * 86400)
 
     def open(self):
         raise NotImplementedError
@@ -326,18 +451,27 @@ class ChatDays(Source):
                 talk = {}
                 for seconds, chat, number, who, text in group:
                     k, title, _who = chats[chat]
-                    d = talk.setdefault(k, {"title": title, "lines": [], "seen": set(), "last": 0})
+                    d = talk.setdefault(k, {"title": title, "lines": [], "seen": set(), "last": 0, "told": 0, "since": 0,
+                                            "with": self.joined(chats[chat])})
                     if number not in d["seen"]:              # one message can hang in two threads with one person
                         d["seen"].add(number)
-                        d["lines"].append("%s: %s" % (who, text))
+                        line = "%s: %s" % (who, text)
+                        if self.PAUSE and (seconds - d["told"] >= self.PAUSE or (
+                                d["since"] >= self.STRETCH and self.clock(seconds) != self.clock(d["told"]))):
+                            # Chronicle shows the first line of a day above its later passages too: hence "from"
+                            d["lines"].append("(%s)" % (self.clock(seconds) if d["lines"] else self.moment(seconds).replace(", ", ", from ")))
+                            d["told"], d["since"] = seconds, 0
+                        d["lines"].append(line)
+                        d["since"] += len(line)
                         d["last"] = max(d["last"], seconds)
                 out = []
                 for k, d in talk.items():
                     rid = "%s:%s" % (day, short_hash(k))
                     pieces = parts(d["lines"])
+                    group = "%s:%s" % (day, short_hash("joined", d["with"])) if d["with"] else rid if len(pieces) > 1 else ""
                     for i, text in enumerate(pieces):
                         out.append({"id": part_id(rid, i), "type": "conversation", "title": d["title"], "text": text,
-                                    "when": day, "updated": self.stamp(d["last"]), **({"group": rid} if len(pieces) > 1 else {})})
+                                    "when": day, "updated": self.stamp(d["last"]), **({"group": group} if group else {})})
                 for r in sorted(out, key=lambda r: r["id"]):
                     if not after or r["id"] > after:
                         yield r["id"], r

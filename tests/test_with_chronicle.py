@@ -11,28 +11,31 @@ import tempfile
 import unittest
 from pathlib import Path
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+import stores
+from base import listed
+
 CHRONICLE = os.environ.get("CHRONICLE", "")
 if CHRONICLE:
     sys.path.insert(0, CHRONICLE)
 
-import stores  # noqa: E402
-
-KEEPS = ("calls", "ai_chats")                  # the stores that throw old things away by themselves
-FILES = {n: str(HERE.parent / "connectors" / (n + "_connector.py")) for n in ("messages", "whatsapp", "calls", "voicemails", "mail", "keep", "ai_chats")}
+FILES = {n: str(stores.CONNECTORS / (n + "_connector.py")) for n in stores.names()}
 
 
 class Meaning:
-    """A stand-in for an embedding model: words belong to a few themes, so "crockery" is close to "bowls"."""
+    """A stand-in for an embedding model: words belong to a few themes, so "crockery" is close to "bowls". A connector's
+    own store can add themes (THEMES in tests/stores/<name>.py). Only the themes of the connectors that are in the
+    memory count: two stores can use one word for different things."""
     THEMES = (("glaze", "bowl", "kiln", "clay", "crockery", "ceramics", "oven"), ("bees", "honey", "insect"), ("book", "library", "reading"), ("yacht",))
+
+    def __init__(self, names):
+        self.themes = [*self.THEMES, *(theme for n in names for theme in getattr(stores.of(n), "THEMES", ()))]
 
     def model_tag(self):
         return "made-up"
 
     def embed(self, text):
         words = re.findall(r"\w+", text.lower())
-        v = [float(sum(any(t in w for t in theme) for w in words)) for theme in self.THEMES] + [0.3]
+        v = [float(sum(any(t in w for t in theme) for w in words)) for theme in self.themes] + [0.3]
         n = sum(x * x for x in v) ** 0.5
         return [x / n for x in v]
 
@@ -40,6 +43,24 @@ class Meaning:
 
     def embed_batch(self, texts, chunk=16):
         return [self.embed(t) for t in texts]
+
+
+def remember(test, home, options):
+    """A memory server with these connectors in it, {name: options}, not refreshed yet."""
+    from chronicle_server.memory import Memory
+    from chronicle_server.settings import Settings
+    home.mkdir(parents=True, exist_ok=True)
+    (home / "config.json").write_text(json.dumps({"engine": {"embeddings": {"model": "hashing"}}, "sources": [
+        {"name": n, "connector": FILES[n], "options": o} for n, o in options.items()]}), encoding="utf-8")
+    m = Memory(Settings.load(home))
+    test.addCleanup(m.close)
+    m.core.embedder = m.core.reducer.embedder = m.recall.embedder = Meaning(sorted(options))
+    return m
+
+
+def load(name, options):
+    from engine.connectors import load
+    return load(FILES[name], options)
 
 
 @unittest.skipUnless(CHRONICLE, "CHRONICLE does not name a checkout of Chronicle")
@@ -52,23 +73,27 @@ class TestWithChronicle(unittest.TestCase):
 
     def test_each_connector_conforms(self):
         from engine.conformance import check
-        from engine.connectors import load
         for name, options in self.options.items():
-            for more in ({}, {"start": "2026-01-03"}, *([{"keep_expired": True}] if name in KEEPS else [])):
-                self.assertEqual(check(lambda o, f=FILES[name]: load(f, o), {**options, **more}), [], (name, more))
+            c = load(name, options)
+            for more in ({}, {"start": "2026-01-03"}, *([{c.KEEP: True}] if c.KEEP in c.o else [])):
+                self.assertEqual(check(lambda o, n=name: load(n, o), {**options, **more}), [], (name, more))
 
     def memory(self, **changed):
-        """The memory server with every connector in it, refreshed."""
-        from chronicle_server.memory import Memory
-        from chronicle_server.settings import Settings
-        home = self.dir / "home"
-        home.mkdir(exist_ok=True)
-        (home / "config.json").write_text(json.dumps({"engine": {"embeddings": {"model": "hashing"}}, "sources": [
-            {"name": n, "connector": FILES[n], "options": {**o, **changed.get(n, {})}} for n, o in self.options.items()]}), encoding="utf-8")
-        m = Memory(Settings.load(home))
-        self.addCleanup(m.close)
-        m.core.embedder = m.core.reducer.embedder = m.recall.embedder = Meaning()
-        return m
+        """The memory server with every connector in it."""
+        return remember(self, self.dir / "home", {n: {**o, **changed.get(n, {})} for n, o in self.options.items()})
+
+    def test_a_source_that_keeps_can_stop_keeping(self):
+        keeps = {n: load(n, o).KEEP for n, o in self.options.items() if load(n, o).KEEP in load(n, o).o}
+        for turn, keep in enumerate((True, True, False, False)):
+            m = self.memory(**{n: {option: keep} for n, option in keeps.items()})
+            rep = m.refresh()
+            self.assertEqual(rep["problems"], [], (turn, keep))
+            for n in keeps:
+                self.assertEqual((rep["sources"][n]["records"], rep["sources"][n]["new"]), (self.count(n), 0 if turn else self.count(n)), (n, turn))
+            m.close()
+
+    def count(self, name, **more):
+        return len(listed(load(name, {**self.options[name], **more})))
 
     def found(self, m, query, n=20):
         return m.recall.search(query, n, list(self.options), [])["results"]
@@ -78,7 +103,8 @@ class TestWithChronicle(unittest.TestCase):
         rep = m.refresh()
         self.assertEqual(rep["problems"], [])
         self.assertEqual({n: s["records"] for n, s in rep["sources"].items()},
-                         {"messages": 5, "whatsapp": 4, "calls": 5, "voicemails": 3, "mail": 5, "keep": 4, "ai_chats": 3})
+                         {n: self.count(n) for n in self.options})
+        self.assertTrue(all(s["records"] for s in rep["sources"].values()))
         self.assertEqual(rep["vectors"]["waiting"], 0)
 
         # by meaning: none of these words is in any record
@@ -102,15 +128,18 @@ class TestWithChronicle(unittest.TestCase):
         m.refresh()
         self.assertIn("kiln on Sunday", json.dumps(self.found(m, "Shall we fire the kiln on Sunday", 50)))
         for table, where in (("messages", "ROWID = 11"),):
-            stores.run_sql(self.dir / "stores/mail/MailData/Envelope Index", "DELETE FROM %s WHERE %s" % (table, where))
+            stores.run_sql(Path(self.options["mail"]["folder"]) / "MailData" / "Envelope Index", "DELETE FROM %s WHERE %s" % (table, where))
         stores.run_sql(self.options["calls"]["db"], "DELETE FROM ZCALLRECORD WHERE Z_PK = 2")
         rep = m.refresh()["sources"]
         self.assertEqual((rep["mail"]["gone"], rep["calls"]["gone"]), (1, 0))        # the old call stays
         self.assertNotIn("kiln on Sunday", json.dumps(self.found(m, "Shall we fire the kiln on Sunday", 50)))
 
-        rep = self.memory(calls={"keep_expired": True, "skip": ["Pat Testley"]}, messages={"skip": ["Pat Testley"]}).refresh()
+        skip = {"skip": ["Pat Testley"]}
+        rep = self.memory(calls={"keep_expired": True, **skip}, messages=skip).refresh()
         self.assertEqual(rep["problems"], [])
-        self.assertEqual((rep["sources"]["messages"]["records"], rep["sources"]["calls"]["records"]), (1, 1))
+        for name in ("messages", "calls"):
+            self.assertEqual(rep["sources"][name]["records"], self.count(name, **skip), name)
+            self.assertLess(self.count(name, **skip), self.count(name))
 
     def test_a_store_that_is_gone_leaves_its_records_alone(self):
         m = self.memory()

@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
 """Google Keep as a connector: notes and lists, from a Google Takeout download or from a local copy.
 
-One record per note. Notes in the trash are left out. A picture counts only through the note's title and text.
+One record per note, with the days it was written and last changed. Of a list, what is still open and what is done stand
+apart. A saved link brings the title and the description of its page. Notes in the trash are left out.
 
 Google has no Keep API for personal accounts, so this file does not sign in anywhere. It reads one of:
     folder   an unpacked Takeout download, or its zip (takeout.google.com, choose Keep). It is a snapshot: replace it
-             to bring the notes up to date. Takeout can make a new one every two months by itself
+             to bring the notes up to date. Takeout can make a new one every two months by itself. It holds no words
+             of pictures. This was written from descriptions of the format: no real download has been read yet
     db       a SQLite copy that a sync tool of yours keeps. It needs a table `notes` with note_id, title, content and
-             updated_at, and may have created_at, labels (names with commas), web_link, archived and trashed
+             updated_at, and may have created_at, labels (names with commas), web_link, archived and trashed. In
+             content, a line such as "[ ] milk" or "[x] bread" is an item of a list. These columns make notes easier to
+             find, when your tool can fill them:
+                 links          the links of the note, as JSON: [{"url": "...", "title": "...", "description": "..."}]
+                 pictures       how many pictures and drawings the note has
+                 picture_text   the words Google has read in them, with an empty line between two pictures
+                 edited_at      when a person last changed the note. updated_at often moves without that, for all notes
+                                at once
 
 Options besides those:
     skip_labels     leave out notes with one of these labels
@@ -29,13 +38,62 @@ if str(Path(__file__).resolve().parent) not in sys.path:
 
 from connector_common import OptionError, Skip, Source, columns, part_id, parts, pick, readonly, run, tidy, tidy_lines  # noqa: E402
 
-BULK = 100                       # this many notes edited on one day: a relabel or an import, not news about each note
+BULK = 30                        # this many notes changed on one day: a relabel or an import, not news about each note
+LINE = 300                       # items of a list are joined up to this length: each line says whether they are done
+ABOUT_PAGE = 300                 # characters kept of what a page says about itself
+WORDLESS = "(a picture without words)"
+ITEM = re.compile(r"(?:[-*] )?\[([ xX]?)\](?: |$)(.*)")
+
+
+def checklist(items):
+    """The lines for (done, text) pairs: what is still open first, then what is done."""
+    out = []
+    for label, wanted in (("still open", False), ("done", True)):
+        line = ""
+        for text in (t for done, t in items if t and bool(done) == wanted):
+            if line and len(line) + len(text) > LINE:
+                out.append(line)
+                line = ""
+            line = "%s; %s" % (line, text) if line else "%s: %s" % (label, text)
+        out += [line] if line else []
+    return out
+
+
+def with_lists(text):
+    """A text in which each run of lines such as "[ ] milk" is written as `checklist` does. A line right below an item
+    belongs to it."""
+    out, items = [], []
+    for line in [*text.split("\n"), ""]:
+        m = ITEM.match(line)
+        if m:
+            items.append((m.group(1).strip(), m.group(2).strip()))
+        elif items and line:
+            items[-1] = (items[-1][0], ("%s %s" % (items[-1][1], line)).strip())
+        else:
+            out += [*checklist(items), line]
+            items = []
+    return "\n".join(out).strip()
+
+
+def bare(url):
+    """An address without what may differ between two ways of writing it."""
+    return re.sub(r"^https?://(www\.)?|/$", "", tidy(url).casefold())
+
+
+def link_list(v):
+    """The links of a note as a list of dicts, whatever the column holds."""
+    try:
+        v = json.loads(v) if isinstance(v, (str, bytes)) else v
+    except ValueError:
+        return []
+    return [x for x in v if isinstance(x, dict) and x.get("url")] if isinstance(v, list) else []
 
 
 class Keep(Source):
     NAME, TITLE, TYPES = "keep", "Keep notes", ["note"]
     ABOUT = "Notes and lists from Google Keep, one record per note."
     OPTIONS = {"folder": "", "db": "", "skip_labels": [], "skip_archived": False}
+    SUGGEST = {"by_date": True}
 
     def setup(self):
         self.skip = Skip(self.o["skip_labels"], "skip_labels")
@@ -74,13 +132,12 @@ class Keep(Source):
             made, edited = (int(n.get(k) or 0) / 1e6 for k in ("createdTimestampUsec", "userEditedTimestampUsec"))
             text = tidy_lines(n.get("textContent"))
             if n.get("listContent"):
-                text = "\n".join("[%s] %s" % ("x" if i.get("isChecked") else " ", tidy(i.get("text"))) for i in n["listContent"])
-            links = ["%s %s" % (tidy(a.get("title")), a.get("url") or "") for a in n.get("annotations") or [] if a.get("url") and a["url"] not in text]
+                text = "\n".join(checklist([(i.get("isChecked"), tidy(i.get("text"))) for i in n["listContent"]]))
             rid = "%d" % round((made or edited) * 1e6)       # Takeout gives no id; the moment a note was made is its own
             seen[rid] += 1
-            yield {"id": rid if seen[rid] == 1 else "%s-%d" % (rid, seen[rid]), "title": n.get("title"), "text": "\n".join([text, *links]).strip(),
+            yield {"id": rid if seen[rid] == 1 else "%s-%d" % (rid, seen[rid]), "title": n.get("title"), "text": text, "links": link_list(n.get("annotations")),
                    "labels": [tidy(x.get("name")) for x in n.get("labels") or []], "made": made, "edited": edited or made,
-                   "gone": n.get("isTrashed"), "archived": n.get("isArchived"), "picture": bool(n.get("attachments"))}
+                   "gone": n.get("isTrashed"), "archived": n.get("isArchived"), "picture": bool(n.get("attachments")), "seen": ""}
 
     @staticmethod
     def _seconds(v):
@@ -94,11 +151,12 @@ class Keep(Source):
         with closing(readonly(self.o["db"], "the copy of the notes")) as c:
             have = columns(c, "notes")
             for r in c.execute("SELECT %s FROM notes n" % pick(have, "n", "note_id", "title", "content", "labels", "created_at", "updated_at",
-                                                               "web_link", "archived", "trashed")):
-                yield {"id": str(r["note_id"]), "title": r["title"], "text": tidy_lines(r["content"]),
+                                                               "web_link", "archived", "trashed", "links", "pictures", "picture_text", "edited_at")):
+                yield {"id": str(r["note_id"]), "title": r["title"], "text": with_lists(tidy_lines(r["content"])), "links": link_list(r["links"]),
                        "labels": [tidy(x) for x in str(r["labels"] or "").split(",") if tidy(x)], "made": self._seconds(r["created_at"]),
-                       "edited": self._seconds(r["updated_at"]) or self._seconds(r["created_at"]), "gone": r["trashed"],
-                       "archived": r["archived"], "link": r["web_link"], "picture": False}
+                       "edited": next(filter(None, (self._seconds(r[k]) for k in ("edited_at", "updated_at", "created_at"))), 0),
+                       "gone": r["trashed"], "archived": r["archived"], "link": r["web_link"],
+                       "picture": bool(r["pictures"] or r["picture_text"]), "seen": tidy_lines(r["picture_text"])}
 
     def _notes(self, trouble):
         every = list(self._copy() if self.o["db"] else self._takeout(trouble))
@@ -108,21 +166,51 @@ class Keep(Source):
 
     # -- the records
 
+    @staticmethod
+    def _pages(n, title):
+        """(title, lines) for a note with links: what their pages are called and what they say about themselves. A note
+        that is nothing but one link takes the title of the page."""
+        lines, only = [], not title and len(n["links"]) == 1 and not re.sub(r"https?://\S+", "", n["text"]).strip()
+        there = {bare(u) for u in re.findall(r"https?://\S+", n["text"])}
+        for x in n["links"]:
+            url, name, about = tidy(x["url"]), tidy(x.get("title")), tidy(x.get("description"))[:ABOUT_PAGE].strip()
+            if bare(name) == bare(url):
+                name = ""
+            title = title or (name if only else "")
+            told = [w for w in (name, about) if w and w not in title and w not in n["text"]]
+            if len(told) == 2 and (told[1] in told[0] or told[0] in told[1]):
+                told = [max(told, key=len)]
+            line = " ".join([*(w if w[-1] in ".!?" else w + "." for w in told), *([] if bare(url) in there else [url])])
+            lines += ["link: " + line] if line else []
+        return title, lines
+
+    def _days(self, n, busy):
+        """(the day of the note, the days in words)"""
+        if not n["edited"]:
+            return None, []
+        edited, made = self.day(n["edited"]), self.day(n["made"]) if n["made"] else None
+        if made and (edited in busy or edited <= made):
+            return made if edited in busy else edited, ["(written %s)" % self._named(n["made"])]
+        return edited, ["(%slast changed %s)" % ("written %s, " % self._named(n["made"]) if made else "", self._named(n["edited"]))]
+
+    def _named(self, seconds):
+        return self.moment(seconds).split(",")[0]
+
     def walk(self, after, trouble):
         _every, notes = self._notes(trouble)
         busy = {d for d, n in Counter(self.day(n["edited"]) for n in notes if n["edited"]).items() if n >= BULK}
         out = []
         for n in notes:
-            title = tidy(n["title"])
-            if not title and not n["text"]:
-                if not n["picture"]:
+            title, pages = self._pages(n, tidy(n["title"]))
+            seen = ["in the picture: " + tidy(p) for p in n["seen"].split("\n\n") if p]
+            if not (n["text"] or pages or seen):
+                if not (title or n["picture"]):
                     continue
-                title = "(a picture without words)"
-            when = self.day(n["edited"]) if n["edited"] else None
-            if when in busy and n["made"]:
-                when = self.day(n["made"])
+                if n["picture"]:
+                    title, seen = title or WORDLESS, [WORDLESS] if title else []
+            when, days = self._days(n, busy)
             head = ["labels: " + ", ".join(n["labels"])] if n["labels"] else []
-            pieces = parts(head + n["text"].split("\n")) if n["text"] or head else [""]
+            pieces = parts([*head, *(n["text"].split("\n") if n["text"] else []), *pages, *seen, *days]) or [""]
             for i, text in enumerate(pieces):
                 r = {"id": part_id(n["id"], i), "type": "note", "title": title, "text": text.strip(), "when": when,
                      "updated": self.stamp(n["edited"]) if n["edited"] else None, "group": n["id"] if len(pieces) > 1 else None}
@@ -132,6 +220,12 @@ class Keep(Source):
         for r in sorted(out, key=lambda r: r["id"]):
             if not after or r["id"] > after:
                 yield r["id"], r
+
+    def coverage(self):
+        every, notes = self._notes([])
+        first = min((n["made"] or n["edited"] for n in notes if n["made"] or n["edited"]), default=0)
+        return {"from": self.day(first) if first else None, "without_text": sum(not (n["text"] or n["links"] or n["seen"]) for n in notes),
+                "left_out": sum(not n["gone"] for n in every) - len(notes) or None}
 
     def newest(self):
         every, notes = self._notes([])
